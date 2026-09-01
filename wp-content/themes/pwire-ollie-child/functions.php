@@ -148,13 +148,15 @@ function enqueue_child_block_styles() {
 		// Get the filename and core block name.
 		$filename   = basename( $file, '.css' );
 		$block_name = preg_replace( '/^([^-]+)--/', '$1/', $filename, 1 );
+		$rel_path   = "assets/css/child-block-styles/{$filename}.css";
 
 		wp_enqueue_block_style(
 			$block_name,
 			array(
 				'handle' => "pwire-block-{$filename}",
-				'src'    => get_theme_file_uri( "assets/css/child-block-styles/{$filename}.css" ),
-				'path'   => get_theme_file_path( "assets/css/child-block-styles/{$filename}.css" ),
+				'src'    => get_theme_file_uri( $rel_path ),
+				'path'   => get_theme_file_path( $rel_path ),
+				'ver'    => get_asset_version( $rel_path ),
 			)
 		);
 	}
