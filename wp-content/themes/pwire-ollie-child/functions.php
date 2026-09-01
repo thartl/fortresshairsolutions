@@ -161,3 +161,33 @@ function enqueue_child_block_styles() {
 		);
 	}
 }
+add_filter( 'style_loader_src', __NAMESPACE__ . '\version_ollie_block_styles', 10, 2 );
+/**
+ * Cache-bust child theme overrides for Ollie block styles.
+ *
+ * @param string $src    Stylesheet URL.
+ * @param string $handle Registered stylesheet handle.
+ *
+ * @return string The versioned stylesheet URL.
+ */
+function version_ollie_block_styles( string $src, string $handle ): string {
+	$handle_prefix = 'ollie-block-';
+
+	if ( ! str_starts_with( $handle, $handle_prefix ) ) {
+		return $src;
+	}
+
+	$filename = substr( $handle, strlen( $handle_prefix ) );
+	$rel_path = "assets/styles/{$filename}.css";
+	$file     = get_stylesheet_directory() . '/' . $rel_path;
+
+	if ( ! file_exists( $file ) ) {
+		return $src;
+	}
+
+	return add_query_arg(
+		'ver',
+		get_asset_version( $rel_path ),
+		remove_query_arg( 'ver', $src )
+	);
+}
