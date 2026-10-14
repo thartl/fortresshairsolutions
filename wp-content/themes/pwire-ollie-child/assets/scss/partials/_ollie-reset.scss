@@ -190,8 +190,15 @@ body:not(.wp-admin) header:has(>.is-position-sticky) {
 /* Account for admin bar on mobile */
 
 @media (max-width: 600px) {
-  header:has(>.is-position-sticky) {
+  // Match the desktop rule's specificity: the mobile admin bar scrolls away.
+  body:not(.wp-admin) header:has(>.is-position-sticky) {
     top: 0;
+  }
+
+  // Ollie Pro sets an inline admin-bar offset when hide-on-scroll is off.
+  // Override that default offset on phones without replacing custom offsets.
+  body.admin-bar:not(.wp-admin) header:has(> .is-position-sticky:not([data-sticky-offset])) {
+    top: 0 !important;
   }
 }
 
@@ -229,6 +236,18 @@ body:not(.wp-admin) header.wp-block-template-part:has(> .wp-block-group > .is-po
 
   header:has(>.ollie-unstick-mobile) {
     position: static;
+  }
+
+  // Override Ollie Pro's inline sticky styles through the theme's 781px breakpoint.
+  body:not(.wp-admin) header:has(> .is-position-sticky.ollie-unstick-mobile) {
+    position: static !important;
+    top: auto !important;
+  }
+
+  // Hide-on-scroll transforms must not move a header that scrolls normally.
+  body:not(.wp-admin) header > .is-position-sticky.ollie-unstick-mobile[data-sticky-on-scroll-up="true"] {
+    transform: none;
+    transition: none;
   }
 }
 
