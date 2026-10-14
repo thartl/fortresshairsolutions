@@ -1,7 +1,7 @@
 import {__} from '@wordpress/i18n';
 import {useEffect, useMemo} from '@wordpress/element';
 import {useSelect, dispatch} from '@wordpress/data';
-import {InspectorControls, useBlockProps, store as blockEditorStore} from '@wordpress/block-editor';
+import {InspectorControls, useBlockProps, store as blockEditorStore, useSettings} from '@wordpress/block-editor';
 import {
 	PanelBody,
 	TextControl,
@@ -398,10 +398,26 @@ export default function Edit( props ) {
 		}
 	}, [uid, uidOwners, clientId] );
 
-	const paletteColors = useSelect( ( select ) => {
-		const settings = select( 'core/block-editor' )?.getSettings?.();
-		return settings?.colors || [];
-	}, [] );
+	const [ themeColors, customColors, defaultColors, showDefaultColors ] =
+		useSettings(
+			'color.palette.theme',
+			'color.palette.custom',
+			'color.palette.default',
+			'color.defaultPalette'
+		);
+	const paletteColors = useMemo(
+		() =>
+			[
+				{ name: __( 'Theme', 'pwire' ), slug: 'theme', colors: themeColors },
+				{
+					name: __( 'Default', 'pwire' ),
+					slug: 'default',
+					colors: showDefaultColors ? defaultColors : [],
+				},
+				{ name: __( 'Custom', 'pwire' ), slug: 'custom', colors: customColors },
+			].filter( ( palette ) => palette.colors?.length ),
+		[ themeColors, customColors, defaultColors, showDefaultColors ]
+	);
 
 	const normalizedFields = useMemo( () => {
 		const out = {};
