@@ -220,6 +220,15 @@ if ( $submit_bg_color !== '' ) {
 if ( $submit_bg_hover_color !== '' ) {
 	$inner_classes[] = 'has-submit-bg-hover-color';
 }
+if ( $field_bg_color !== '' ) {
+	$inner_classes[] = 'has-field-bg-color';
+}
+if ( $field_border_color !== '' ) {
+	$inner_classes[] = 'has-field-border-color';
+}
+if ( $field_border_radius_rem !== '' ) {
+	$inner_classes[] = 'has-field-border-radius';
+}
 $inner_class_attr = implode( ' ', $inner_classes );
 
 $wrapper_attrs = function_exists( 'get_block_wrapper_attributes' )
@@ -236,6 +245,9 @@ foreach ( $field_order as $key ) {
 		? $effective_fields[ $key ]
 		: [];
 
+	if ( ( $cfg['type'] ?? '' ) === 'step-break' ) {
+		continue;
+	}
 	$schema[ $key ] = [
 		'enabled'  => isset( $cfg['enabled'] ) ? (bool) $cfg['enabled'] : true,
 		'required' => isset( $cfg['required'] ) ? (bool) $cfg['required'] : false,
@@ -295,6 +307,7 @@ $schema_b64  = $schema_json ? base64_encode( $schema_json ) : '';
 				data-status-id="<?php echo esc_attr( $form_id . '-status' ); ?>"
 				data-errors-id="<?php echo esc_attr( $form_id . '-errors' ); ?>"
 				data-confirmation-message="<?php echo esc_attr( $confirmation_message ); ?>"
+				data-step-label="<?php echo esc_attr__( 'Step %1$d of %2$d', 'pwire' ); ?>"
 				novalidate
 			>
 				<input type="hidden" name="action" value="pwire_quick_form_submit"/>
@@ -347,10 +360,89 @@ $schema_b64  = $schema_json ? base64_encode( $schema_json ) : '';
 
 					$id    = $form_id . '-' . $key;
 
-					$type = isset( $cfg['type'] ) && is_string( $cfg['type'] ) ? $cfg['type'] : 'text';
+					$type        = isset( $cfg['type'] ) && is_string( $cfg['type'] ) ? $cfg['type'] : 'text';
+					if ( $type === 'step-break' ) {
+						echo '<span data-pwire-step-break hidden></span>';
+						continue;
+					}
 					$is_checkbox = $type === 'checkbox';
+					$is_select   = $type === 'select';
+					$format      = isset( $cfg['format'] ) && is_string( $cfg['format'] ) ? trim( $cfg['format'] ) : '';
+					$format      = $format === 'currency' ? 'currency' : '';
+
+					$validation = isset( $cfg['validation'] ) && is_string( $cfg['validation'] ) ? trim( $cfg['validation'] ) : '';
+					if ( $validation === '' ) {
+						if ( $type === 'email' ) {
+							$validation = 'email';
+						} elseif ( $type === 'tel' ) {
+							$validation = 'tel';
+						} elseif ( $type === 'number' ) {
+							$validation = $format === 'currency' ? 'currency' : 'number';
+						}
+					}
+
+					$number_mode = isset( $cfg['numberMode'] ) && is_string( $cfg['numberMode'] ) && $cfg['numberMode'] === 'decimal'
+						? 'decimal'
+						: 'integer';
+
+					$decimals = isset( $cfg['decimals'] ) && is_numeric( $cfg['decimals'] )
+						? max( 0, min( 2, (int) $cfg['decimals'] ) )
+						: ( $number_mode === 'decimal' ? 2 : 0 );
+
+					if ( $number_mode === 'integer' ) {
+						$decimals = 0;
+					}
+
+					$currency_symbol = isset( $cfg['currencySymbol'] ) && is_string( $cfg['currencySymbol'] )
+						? trim( wp_strip_all_tags( $cfg['currencySymbol'] ) )
+						: '$';
+					$currency_symbol = $currency_symbol !== '' ? $currency_symbol : '$';
+
+					$min_attr = '';
+					if ( array_key_exists( 'min', $cfg ) && is_numeric( $cfg['min'] ) ) {
+						$min_attr = rtrim( rtrim( sprintf( '%.6F', (float) $cfg['min'] ), '0' ), '.' );
+						$min_attr = $min_attr === '-0' ? '0' : $min_attr;
+					}
+
+					$max_attr = '';
+					if ( array_key_exists( 'max', $cfg ) && is_numeric( $cfg['max'] ) ) {
+						$max_attr = rtrim( rtrim( sprintf( '%.6F', (float) $cfg['max'] ), '0' ), '.' );
+						$max_attr = $max_attr === '-0' ? '0' : $max_attr;
+					}
+
+					$input_type = $type;
+					if ( $type === 'number' && $format === 'currency' ) {
+						$input_type = 'text';
+					} elseif ( ! in_array( $type, [ 'email', 'tel', 'number' ], true ) ) {
+						$input_type = 'text';
+					}
+
+					$inputmode = '';
+					if ( $validation === 'currency' || $validation === 'number' ) {
+						$inputmode = $number_mode === 'decimal' ? 'decimal' : 'numeric';
+					}
+
+					$step_attr = '';
+					if ( $input_type === 'number' ) {
+						$step_attr = $number_mode === 'decimal' ? '0.01' : '1';
+					}
+
+					$field_style = isset( $cfg['style'] ) && is_array( $cfg['style'] ) ? $cfg['style'] : [];
+					$field_classes = [ 'pwire-quick-form__field' ];
+					if ( $is_checkbox ) {
+						$field_classes[] = 'pwire-quick-form__field--checkbox';
+					}
+					if ( in_array( 'half-width', $field_style, true ) ) {
+						$field_classes[] = 'pwire-quick-form__field--half-width';
+					}
 
 					$autocomplete = isset( $cfg['autocomplete'] ) && is_string( $cfg['autocomplete'] ) ? $cfg['autocomplete'] : '';
+
+					$select_placeholder = isset( $cfg['placeholder'] ) && is_string( $cfg['placeholder'] )
+						? trim( wp_strip_all_tags( $cfg['placeholder'] ) )
+						: '';
+					$select_placeholder = $select_placeholder !== '' ? $select_placeholder : 'Select an option';
+					$select_options     = isset( $cfg['options'] ) && is_array( $cfg['options'] ) ? $cfg['options'] : [];
 
 					$checkbox_label_html = '';
 					if ( $is_checkbox ) {
@@ -365,7 +457,7 @@ $schema_b64  = $schema_json ? base64_encode( $schema_json ) : '';
 						$label = wp_strip_all_tags( $label );
 					}
 					?>
-					<div class="<?php echo esc_attr( 'pwire-quick-form__field' . ( $is_checkbox ? ' pwire-quick-form__field--checkbox' : '' ) ); ?>">
+					<div class="<?php echo esc_attr( implode( ' ', $field_classes ) ); ?>">
 						<?php if ( $is_checkbox ) : ?>
 							<label class="pwire-quick-form__checkbox-label" for="<?php echo esc_attr( $id ); ?>">
 								<input
@@ -394,6 +486,37 @@ $schema_b64  = $schema_json ? base64_encode( $schema_json ) : '';
 								<?php if ( $required ) : ?>required<?php endif; ?>
 								<?php if ( $autocomplete ) : ?>autocomplete="<?php echo esc_attr( $autocomplete ); ?>"<?php endif; ?>
 							></textarea>
+						<?php elseif ( $is_select ) : ?>
+							<label class="pwire-quick-form__label" for="<?php echo esc_attr( $id ); ?>">
+								<?php echo esc_html( $label ); ?><?php if ( $required ) : ?><span
+									class="pwire-quick-form__required"> *</span><?php endif; ?>
+							</label>
+							<select
+								class="pwire-quick-form__input"
+								id="<?php echo esc_attr( $id ); ?>"
+								name="<?php echo esc_attr( $key ); ?>"
+								<?php if ( $required ) : ?>required<?php endif; ?>
+								<?php if ( $autocomplete ) : ?>autocomplete="<?php echo esc_attr( $autocomplete ); ?>"<?php endif; ?>
+							>
+								<option value=""><?php echo esc_html( $select_placeholder ); ?></option>
+								<?php foreach ( $select_options as $option ) : ?>
+									<?php
+									if ( ! is_array( $option ) ) {
+										continue;
+									}
+
+									$option_value = isset( $option['value'] ) && is_string( $option['value'] ) ? $option['value'] : '';
+									if ( $option_value === '' ) {
+										continue;
+									}
+
+									$option_label = isset( $option['label'] ) && is_string( $option['label'] ) ? $option['label'] : $option_value;
+									$option_label = trim( wp_strip_all_tags( $option_label ) );
+									$option_label = $option_label !== '' ? $option_label : $option_value;
+									?>
+									<option value="<?php echo esc_attr( $option_value ); ?>"><?php echo esc_html( $option_label ); ?></option>
+								<?php endforeach; ?>
+							</select>
 						<?php else : ?>
 							<label class="pwire-quick-form__label" for="<?php echo esc_attr( $id ); ?>">
 								<?php echo esc_html( $label ); ?><?php if ( $required ) : ?><span
@@ -403,15 +526,28 @@ $schema_b64  = $schema_json ? base64_encode( $schema_json ) : '';
 								class="pwire-quick-form__input"
 								id="<?php echo esc_attr( $id ); ?>"
 								name="<?php echo esc_attr( $key ); ?>"
-								type="<?php echo esc_attr( $type ); ?>"
+								type="<?php echo esc_attr( $input_type ); ?>"
 								<?php if ( $required ) : ?>required<?php endif; ?>
 								<?php if ( $autocomplete ) : ?>autocomplete="<?php echo esc_attr( $autocomplete ); ?>"<?php endif; ?>
+								<?php if ( $inputmode ) : ?>inputmode="<?php echo esc_attr( $inputmode ); ?>"<?php endif; ?>
+								<?php if ( $step_attr ) : ?>step="<?php echo esc_attr( $step_attr ); ?>"<?php endif; ?>
+								<?php if ( $input_type === 'number' && $min_attr !== '' ) : ?>min="<?php echo esc_attr( $min_attr ); ?>"<?php endif; ?>
+								<?php if ( $input_type === 'number' && $max_attr !== '' ) : ?>max="<?php echo esc_attr( $max_attr ); ?>"<?php endif; ?>
+								<?php if ( $validation ) : ?>data-pwire-validation="<?php echo esc_attr( $validation ); ?>"<?php endif; ?>
+								<?php if ( $validation === 'number' || $validation === 'currency' ) : ?>data-pwire-number-mode="<?php echo esc_attr( $number_mode ); ?>"<?php endif; ?>
+								<?php if ( $validation === 'number' || $validation === 'currency' ) : ?>data-pwire-decimals="<?php echo esc_attr( (string) $decimals ); ?>"<?php endif; ?>
+								<?php if ( $min_attr !== '' ) : ?>data-pwire-min="<?php echo esc_attr( $min_attr ); ?>"<?php endif; ?>
+								<?php if ( $max_attr !== '' ) : ?>data-pwire-max="<?php echo esc_attr( $max_attr ); ?>"<?php endif; ?>
+								<?php if ( $validation === 'currency' ) : ?>data-pwire-currency-symbol="<?php echo esc_attr( $currency_symbol ); ?>"<?php endif; ?>
+								<?php if ( $validation === 'postal_code' ) : ?>autocapitalize="characters"<?php endif; ?>
 							/>
 						<?php endif; ?>
 					</div>
 				<?php endforeach; ?>
 
 				<div class="pwire-quick-form__actions">
+					<button type="button" class="pwire-quick-form__button wp-element-button" data-pwire-back hidden><?php esc_html_e( 'Back', 'pwire' ); ?></button>
+					<button type="button" class="pwire-quick-form__button wp-element-button" data-pwire-next hidden><?php esc_html_e( 'Next', 'pwire' ); ?></button>
 					<button type="submit" class="pwire-quick-form__button wp-element-button">
 						<?php echo esc_html( $submit_label ); ?>
 					</button>

@@ -10,7 +10,7 @@
  * @wordpress-plugin
  * Plugin Name: ForTRESS Hair Solutions Core Functionality
  * Description: This contains your site's core functionality so that it is theme-independent. <strong>It should always be activated</strong>.
- * Version:     1.0.3
+ * Version:     1.0.4
  * Author:      Tomas Hartl
  * Author URI:  https://osiminteractive.com
  * License:     GPL-2.0+ License URI: http://www.gnu.org/licenses/gpl-2.0.txt
