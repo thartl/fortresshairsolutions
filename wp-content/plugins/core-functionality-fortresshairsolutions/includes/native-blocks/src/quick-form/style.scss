@@ -10,8 +10,24 @@
 	border: none;
 	font-size: inherit;
 
-	.pwire-quick-form__field + .pwire-quick-form__field {
-		margin-top: var(--pwire-quick-form-field-gap);
+	[hidden] {
+		display: none !important;
+	}
+
+	.pwire-quick-form__form,
+	.pwire-quick-form__editor-preview {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: var(--pwire-quick-form-field-gap);
+	}
+
+	.pwire-quick-form__field,
+	.pwire-quick-form__actions {
+		grid-column: 1 / -1;
+	}
+
+	.pwire-quick-form__field--half-width {
+		grid-column: span 1;
 	}
 
 	.pwire-quick-form__label {
@@ -73,7 +89,42 @@
 	}
 
 	.pwire-quick-form__actions {
-		margin-top: var(--pwire-quick-form-field-gap);
+		margin-top: 0;
+	}
+
+	.pwire-quick-form__form[data-pwire-multistep] .pwire-quick-form__actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem;
+	}
+
+	.pwire-quick-form__progress,
+	.pwire-quick-form__step-break {
+		grid-column: 1 / -1;
+		margin: 0;
+	}
+
+	.pwire-quick-form__step-break {
+		border-block: 1px dashed currentColor;
+		padding-block: 0.75rem;
+	}
+
+	.pwire-quick-form__form[data-pwire-multistep] .pwire-quick-form__button,
+	.pwire-quick-form__form[data-pwire-multistep] .pwire-quick-form__input:not([type="checkbox"]) {
+		min-height: 2.75rem;
+	}
+
+	// Keep Back secondary, including when custom submit and hover colours are set.
+	&.pwire-quick-form .pwire-quick-form__button[data-pwire-back] {
+		color: var(--pwire-quick-form-submit-bg-color, var(--wp--preset--color--primary, inherit));
+		background-color: transparent;
+		border: 1px solid currentColor;
+
+		&:hover,
+		&:focus-visible {
+			color: var(--pwire-quick-form-submit-bg-hover-color, var(--pwire-quick-form-submit-bg-color, var(--wp--preset--color--primary, inherit)));
+			background-color: transparent;
+		}
 	}
 
 	.pwire-quick-form__status {
@@ -87,7 +138,7 @@
 		border: 1px solid #f3b8b8;
 		background: #fdf2f2;
 		color: #b23b3b;
-		border-radius: var(--pwire-quick-form-field-border-radius);
+		border-radius: var(--pwire-quick-form-field-border-radius, 5px);
 	}
 
 	.pwire-quick-form__errors-message {
@@ -144,7 +195,7 @@
 		font-size: inherit;
 		padding: 0.375rem 1.75rem;
 		border: none;
-		border-radius: var(--pwire-quick-form-field-border-radius);
+		border-radius: var(--pwire-quick-form-field-border-radius, 5px);
 		text-decoration: none;
 
 		.pwire-quick-form__spinner {
@@ -183,6 +234,12 @@
 	@media (prefers-reduced-motion: reduce) {
 		.pwire-quick-form__button .pwire-quick-form__spinner {
 			animation: none;
+		}
+	}
+
+	@media (max-width: 67rem) {
+		.pwire-quick-form__field--half-width {
+			grid-column: 1 / -1;
 		}
 	}
 }

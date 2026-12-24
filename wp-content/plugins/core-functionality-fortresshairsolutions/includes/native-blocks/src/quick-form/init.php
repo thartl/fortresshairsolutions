@@ -3,15 +3,39 @@ declare( strict_types=1 );
 
 namespace PWire\NativeBlocks\QuickForm;
 
+use PWire\NativeBlocks\QuickForm\Blocklist;
+use PWire\NativeBlocks\QuickForm\SpamRetention;
 use WP_Error;
 use WP_REST_Request;
 
 // Phase 0: load canonical field registry + merge helpers (side-effect-free).
 require_once __DIR__ . '/fields-config.php';
+require_once __DIR__ . '/email-blocks.php';
+require_once __DIR__ . '/recovered-notification.php';
 
+// Loading the modules only registers callbacks. Rule storage is read on demand.
+if ( PHP_VERSION_ID >= 80200 && function_exists( 'wp_set_option_autoload' ) && ! is_multisite() ) {
+	require_once __DIR__ . '/blocklist-updater.php';
+	require_once __DIR__ . '/blocklist-matcher.php';
+	Blocklist\register_sync_hook();
+	require_once __DIR__ . '/spam-retention.php';
+	SpamRetention\register_hooks();
+	if ( is_admin() ) {
+		require_once __DIR__ . '/blocklist-admin.php';
+		Blocklist\register_admin_hooks();
+	}
+	if ( defined( 'WP_CLI' ) && WP_CLI ) {
+		require_once __DIR__ . '/blocklist-cli.php';
+		\WP_CLI::add_command( 'pwire quick-form blocklist analyze', __NAMESPACE__ . '\Blocklist\analyze_entries' );
+	}
+}
+
+const QUICK_FORM_EMAIL_MAX_BYTES = 254;
+const QUICK_FORM_MESSAGE_MAX_BYTES = 16384;
 const PWIRE_QUICK_FORM_DEFAULT_CONFIRMATION = 'Thank you! We’ll be in touch soon.';
 
 add_action( 'init', __NAMESPACE__ . '\register_cpt' );
+add_action( 'transition_post_status', __NAMESPACE__ . '\notify_on_spam_recovery', 10, 3 );
 add_action( 'rest_api_init', __NAMESPACE__ . '\register_rest_routes' );
 
 // Expose registry to the block editor (no behavior change yet).
@@ -21,7 +45,11 @@ add_action( 'admin_post_nopriv_pwire_quick_form_submit', __NAMESPACE__ . '\handl
 add_action( 'admin_post_pwire_quick_form_submit', __NAMESPACE__ . '\handle_admin_post' );
 
 if ( is_admin() ) {
-	add_action( 'add_meta_boxes', __NAMESPACE__ . '\register_entry_metaboxes' );
+	add_action( 'admin_post_' . LEAD_NOTIFICATION_ACTION, __NAMESPACE__ . '\handle_saved_lead_notification' );
+	add_action( 'admin_footer-post.php', __NAMESPACE__ . '\render_saved_lead_notification_form' );
+	add_filter( 'manage_edit-pwire_qform_entry_sortable_columns', __NAMESPACE__ . '\add_sortable_entry_columns' );
+	add_filter( 'posts_orderby', __NAMESPACE__ . '\sort_entry_spam_status', 10, 2 );
+	add_action( 'add_meta_boxes_pwire_qform_entry', __NAMESPACE__ . '\register_entry_metaboxes' );
 	add_filter( 'manage_pwire_qform_entry_posts_columns', __NAMESPACE__ . '\add_entry_columns' );
 	add_action( 'manage_pwire_qform_entry_posts_custom_column', __NAMESPACE__ . '\render_entry_column', 10, 2 );
 	add_action( 'admin_head', __NAMESPACE__ . '\add_entry_admin_styles' );
@@ -29,8 +57,6 @@ if ( is_admin() ) {
 	add_filter( 'views_edit-pwire_qform_entry', __NAMESPACE__ . '\adjust_entry_list_views' );
 	add_filter( 'quick_edit_statuses', __NAMESPACE__ . '\filter_entry_quick_edit_statuses', 10, 4 );
 	add_filter( 'wp_insert_post_data', __NAMESPACE__ . '\normalize_entry_post_status', 10, 2 );
-	add_action( 'admin_footer-post.php', __NAMESPACE__ . '\render_entry_status_ui_overrides' );
-	add_action( 'admin_footer-post-new.php', __NAMESPACE__ . '\render_entry_status_ui_overrides' );
 }
 
 function expose_registry_to_editor(): void {
@@ -56,6 +82,8 @@ function register_cpt(): void {
 			'name'          => 'Form Entries',
 			'singular_name' => 'Form Entry',
 		],
+		'capabilities' => [ 'create_posts' => 'do_not_allow' ],
+		'map_meta_cap' => true,
 		'public'       => false,
 		'show_ui'      => true,
 		'show_in_menu' => true,
@@ -80,9 +108,27 @@ function register_cpt(): void {
 		'show_in_admin_status_list' => true,
 		'label_count'               => _n_noop( 'Spam <span class="count">(%s)</span>', 'Spam <span class="count">(%s)</span>' ),
 	] );
+
+	register_post_status( 'pwire_archived', [
+		'label'                     => _x( 'Archived', 'post', 'pwire' ),
+		'public'                    => false,
+		'internal'                  => false,
+		'show_in_admin_all_list'    => true,
+		'show_in_admin_status_list' => true,
+		'label_count'               => _n_noop( 'Archived <span class="count">(%s)</span>', 'Archived <span class="count">(%s)</span>', 'pwire' ),
+	] );
 }
 
 function register_entry_metaboxes(): void {
+	add_meta_box(
+		'submitdiv',
+		__( 'Entry status', 'pwire' ),
+		__NAMESPACE__ . '\render_entry_status_metabox',
+		'pwire_qform_entry',
+		'side',
+		'high'
+	);
+
 	add_meta_box(
 		'pwire_qform_entry_details',
 		'Submission Details',
@@ -93,17 +139,81 @@ function register_entry_metaboxes(): void {
 	);
 }
 
+function entry_status_options(): array {
+	return [
+		'pwire_lead'     => __( 'Lead', 'pwire' ),
+		'spam'           => __( 'Spam', 'pwire' ),
+		'pwire_archived' => __( 'Archived', 'pwire' ),
+	];
+}
+
+function render_entry_status_metabox( \WP_Post $post ): void {
+	?>
+	<div class="submitbox" id="submitpost">
+		<div id="minor-publishing">
+			<div class="misc-pub-section">
+				<label for="post_status"><?php esc_html_e( 'Status', 'pwire' ); ?></label>
+				<select name="post_status" id="post_status">
+					<?php foreach ( entry_status_options() as $status => $label ) : ?>
+						<option value="<?php echo esc_attr( $status ); ?>" <?php selected( $post->post_status, $status ); ?>><?php echo esc_html( $label ); ?></option>
+					<?php endforeach; ?>
+				</select>
+			</div>
+			<div class="misc-pub-section">
+				<?php
+				printf(
+					/* translators: 1: Submission date, 2: Submission time. */
+					esc_html__( 'Submitted %1$s at %2$s', 'pwire' ),
+					esc_html( get_the_date( '', $post ) ),
+					esc_html( get_the_time( '', $post ) )
+				);
+				?>
+			</div>
+		</div>
+		<div id="major-publishing-actions">
+			<?php if ( current_user_can( 'delete_post', $post->ID ) ) : ?>
+				<div id="delete-action">
+					<a class="submitdelete deletion" href="<?php echo esc_url( get_delete_post_link( $post->ID ) ); ?>">
+						<?php echo EMPTY_TRASH_DAYS ? esc_html__( 'Move to Trash' ) : esc_html__( 'Delete permanently' ); ?>
+					</a>
+				</div>
+			<?php endif; ?>
+			<div id="publishing-action">
+				<span class="spinner"></span>
+				<?php
+				// WordPress replaces the selected status when the submit button is named 'publish'.
+				submit_button( __( 'Update' ), 'primary large', 'save', false, [ 'id' => 'publish' ] );
+				?>
+			</div>
+			<div class="clear"></div>
+		</div>
+	</div>
+	<?php
+}
+
+function spam_reason_labels(): array {
+	return [
+		'email_blocked' => 'Email address blocked',
+		'domain_blocked' => 'Email domain blocked',
+		'content_blocked' => 'Content blocklist match',
+		'honeypot'      => 'Honeypot field filled',
+		'no_delta'      => 'Missing timing delta',
+		'invalid_delta' => 'Invalid timing delta',
+		'timing_fast'   => 'Submitted too quickly',
+		'timing_slow'   => 'Submitted after timing window',
+		'throttle'      => 'Rate limited (throttle)',
+	];
+}
+
+function get_entry_field_labels( int $entry_id ): array {
+	$labels = get_post_meta( $entry_id, 'pwire_quick_form_field_labels', true );
+	$labels = is_string( $labels ) ? json_decode( $labels, true ) : $labels;
+	return is_array( $labels ) ? $labels : [];
+}
+
 function render_entry_metabox( \WP_Post $post ): void {
 
-	$fields = [];
-
-	$stored_labels = get_post_meta( $post->ID, 'pwire_quick_form_field_labels', true );
-	$stored_labels = is_string( $stored_labels ) ? json_decode( $stored_labels, true ) : $stored_labels;
-	$stored_labels = is_array( $stored_labels ) ? $stored_labels : [];
-
-	if ( $stored_labels ) {
-		$fields = $stored_labels;
-	}
+	$fields = get_entry_field_labels( $post->ID );
 
 	$client_meta = [
 		'spam_status' => 'Spam Status',
@@ -117,14 +227,7 @@ function render_entry_metabox( \WP_Post $post ): void {
 		'user_agent'  => 'User Agent',
 	];
 
-	$spam_reason_labels = [
-		'honeypot'      => 'Honeypot field filled',
-		'no_delta'      => 'Missing timing delta',
-		'invalid_delta' => 'Invalid timing delta',
-		'timing_fast'   => 'Submitted too quickly',
-		'timing_slow'   => 'Submitted after timing window',
-		'throttle'      => 'Rate limited (throttle)',
-	];
+	$spam_reason_labels = spam_reason_labels();
 
 	$timing_state_labels = [
 		'missing'  => 'No delta recorded',
@@ -180,6 +283,7 @@ function render_entry_metabox( \WP_Post $post ): void {
 
 	echo '<h3 style="margin-block: 2rem 0.75rem;">' . esc_html__( 'Sent to', 'pwire' ) . '</h3>';
 	echo '<p>' . esc_html( $sent_to !== '' ? $sent_to : '—' ) . '</p>';
+	render_saved_lead_notification( $post );
 
 	echo '<hr style="margin-block:4rem 1rem;" />';
 
@@ -241,6 +345,25 @@ function render_entry_metabox( \WP_Post $post ): void {
 
 	echo '</tbody>';
 	echo '</table>';
+	$match = describe_blocklist_match( $post->ID );
+	if ( $match !== '' ) {
+		echo '<p><strong>Community blocklist</strong><br>' . esc_html( $match ) . '</p>';
+		echo '<p>Rule version <code>' . esc_html( (string) get_post_meta( $post->ID, 'pwire_blocklist_version', true ) ) . '</code></p>';
+	}
+}
+
+function describe_blocklist_match( int $post_id ): string {
+	if ( ! get_post_meta( $post_id, 'pwire_blocklist_matched', true ) ) {
+		return '';
+	}
+	$mode = get_post_meta( $post_id, 'pwire_blocklist_mode', true );
+	return sprintf(
+		'%s (%s, %s) — %s',
+		$mode === 'detect' ? 'Detected only' : 'Blocklist matched',
+		get_post_meta( $post_id, 'pwire_blocklist_field', true ),
+		get_post_meta( $post_id, 'pwire_blocklist_source', true ),
+		get_post_meta( $post_id, 'pwire_blocklist_match', true )
+	);
 }
 
 function add_entry_columns( array $columns ): array {
@@ -293,6 +416,28 @@ function add_entry_columns( array $columns ): array {
 	}
 
 	return $new;
+}
+
+function add_sortable_entry_columns( array $columns ): array {
+	$columns['pwire_spam_status'] = 'pwire_spam_status';
+	return $columns;
+}
+
+function sort_entry_spam_status( string $orderby, \WP_Query $query ): string {
+	if ( ! $query->is_main_query() || $query->get( 'orderby' ) !== 'pwire_spam_status'
+		|| get_current_screen()?->id !== 'edit-pwire_qform_entry' ) {
+		return $orderby;
+	}
+
+	global $wpdb;
+	$order = strtoupper( (string) $query->get( 'order' ) ) === 'DESC' ? 'DESC' : 'ASC';
+
+	// Scalar lookups preserve entries with no status metadata and avoid duplicate list rows.
+	$status = "COALESCE(NULLIF((SELECT meta_value FROM {$wpdb->postmeta}
+		WHERE post_id = {$wpdb->posts}.ID AND meta_key = 'pwire_spam_status' ORDER BY meta_id LIMIT 1), ''), 'OK')";
+	$detected = "EXISTS (SELECT 1 FROM {$wpdb->postmeta}
+		WHERE post_id = {$wpdb->posts}.ID AND meta_key = 'pwire_blocklist_mode' AND meta_value = 'detect')";
+	return "$status $order, $detected $order, {$wpdb->posts}.post_date DESC, {$wpdb->posts}.ID DESC";
 }
 
 function render_entry_column( string $column, int $post_id ): void {
@@ -355,6 +500,10 @@ function render_entry_column( string $column, int $post_id ): void {
 				echo esc_html( (string) $status );
 			} else {
 				echo 'OK';
+			}
+			$match = describe_blocklist_match( $post_id );
+			if ( $match !== '' ) {
+				echo '<br><small>' . esc_html( $match ) . '</small>';
 			}
 			break;
 	}
@@ -447,10 +596,7 @@ function filter_entry_quick_edit_statuses( array $statuses, string $post_type, b
 		$filtered['-1'] = __( '&mdash; No Change &mdash;' );
 	}
 
-	$filtered['pwire_lead'] = __( 'Lead', 'pwire' );
-	$filtered['spam']       = __( 'Spam', 'pwire' );
-
-	return $filtered;
+	return $filtered + entry_status_options();
 }
 
 function normalize_entry_post_status( array $data, array $postarr ): array {
@@ -471,61 +617,6 @@ function normalize_entry_post_status( array $data, array $postarr ): array {
 	}
 
 	return $data;
-}
-
-function render_entry_status_ui_overrides(): void {
-	$screen = get_current_screen();
-	if ( ! $screen || $screen->post_type !== 'pwire_qform_entry' ) {
-		return;
-	}
-	?>
-	<script>
-		(() => {
-			const select = document.getElementById('post_status');
-			const hidden = document.getElementById('hidden_post_status');
-			const display = document.getElementById('post-status-display');
-
-			if (!select || !hidden) {
-				return;
-			}
-
-			const leadLabel = 'Lead';
-			const spamLabel = 'Spam';
-
-			const normalizeStatus = (value) => {
-				const normalized = String(value || '').toLowerCase();
-				return normalized === 'spam' ? 'spam' : 'pwire_lead';
-			};
-
-			const applyStatusUi = (status) => {
-				const normalized = normalizeStatus(status);
-				select.innerHTML = '';
-
-				const leadOption = new Option(leadLabel, 'pwire_lead');
-				const spamOption = new Option(spamLabel, 'spam');
-				select.add(leadOption);
-				select.add(spamOption);
-
-				select.value = normalized;
-				hidden.value = normalized;
-
-				if (display) {
-					display.textContent = normalized === 'spam' ? spamLabel : leadLabel;
-				}
-			};
-
-			applyStatusUi(hidden.value || select.value);
-
-			select.addEventListener('change', () => {
-				const normalized = normalizeStatus(select.value);
-				hidden.value = normalized;
-				if (display) {
-					display.textContent = normalized === 'spam' ? spamLabel : leadLabel;
-				}
-			});
-		})();
-	</script>
-	<?php
 }
 
 function register_rest_routes(): void {
@@ -799,20 +890,24 @@ function find_quick_form_attrs_by_uid( array $blocks, string $uid ): ?array {
 	return null;
 }
 
-function get_notification_emails_from_block( int $post_id, string $uid ): string {
+function get_quick_form_attrs_from_post( int $post_id, string $uid ): ?array {
 	if ( $post_id <= 0 || $uid === '' ) {
-		return '';
+		return null;
 	}
 
 	$content = get_post_field( 'post_content', $post_id );
 	$content = is_string( $content ) ? $content : '';
 	if ( $content === '' ) {
-		return '';
+		return null;
 	}
 
 	$blocks = parse_blocks( $content );
-	$attrs  = find_quick_form_attrs_by_uid( is_array( $blocks ) ? $blocks : [], $uid );
 
+	return find_quick_form_attrs_by_uid( is_array( $blocks ) ? $blocks : [], $uid );
+}
+
+function get_notification_emails_from_block( int $post_id, string $uid ): string {
+	$attrs = get_quick_form_attrs_from_post( $post_id, $uid );
 	if ( ! $attrs ) {
 		return '';
 	}
@@ -822,6 +917,14 @@ function get_notification_emails_from_block( int $post_id, string $uid ): string
 		: '';
 
 	return $raw;
+}
+
+function get_submission_fields_config( array $block_attrs ): array {
+	$field_overrides = isset( $block_attrs['fields'] ) && is_array( $block_attrs['fields'] )
+		? $block_attrs['fields']
+		: [];
+
+	return get_effective_quick_form_fields_config( $field_overrides );
 }
 
 function process_submission( array $raw ): array {
@@ -840,9 +943,31 @@ function process_submission( array $raw ): array {
 		? trim( sanitize_text_field( $raw['pwire_block_uid'] ) )
 		: '';
 
-	$notification_to = '';
+	$block_attrs = [];
 	if ( $post_id > 0 && $uid !== '' ) {
-		$notification_to = sanitize_notification_emails( get_notification_emails_from_block( $post_id, $uid ) );
+		$block_attrs = get_quick_form_attrs_from_post( $post_id, $uid ) ?: [];
+	}
+
+	$fields_config = get_submission_fields_config( $block_attrs );
+
+	// A resolved block's email and message settings take precedence over the posted schema.
+	if ( $block_attrs ) {
+		foreach ( [ 'email', 'message' ] as $field ) {
+			if ( isset( $fields_config['fields'][ $field ] ) ) {
+				$schema[ $field ] = [
+					'enabled'  => $fields_config['fields'][ $field ]['enabled'],
+					'required' => $fields_config['fields'][ $field ]['required'],
+				];
+			}
+		}
+	}
+
+	$notification_to = '';
+	if ( $block_attrs ) {
+		$notification_raw = isset( $block_attrs['notificationEmails'] ) && is_string( $block_attrs['notificationEmails'] )
+			? $block_attrs['notificationEmails']
+			: '';
+		$notification_to  = sanitize_notification_emails( $notification_raw );
 	}
 
 	if ( $notification_to === '' && isset( $raw['pwire_notification_blob'] ) && is_string( $raw['pwire_notification_blob'] ) ) {
@@ -855,8 +980,9 @@ function process_submission( array $raw ): array {
 		}
 	}
 
-	$clean = sanitize_fields( $raw, $schema );
-	$field_labels = build_field_labels_for_submission( $schema );
+	$clean          = sanitize_fields( $raw, $schema, $fields_config );
+	$storage_fields = format_fields_for_submission( $clean, $fields_config );
+	$field_labels   = build_field_labels_for_submission( $schema, $fields_config );
 
 	$loaded_at = isset( $raw['pwire_loaded_at'] ) && is_string( $raw['pwire_loaded_at'] )
 		? trim( $raw['pwire_loaded_at'] )
@@ -866,10 +992,39 @@ function process_submission( array $raw ): array {
 		? trim( $raw['pwire_delta_ms'] )
 		: '';
 
+	$email_blocked = is_email_blocked( (string) ( $clean['email'] ?? '' ) );
+	$domain_blocked = is_email_domain_blocked( (string) ( $clean['email'] ?? '' ) );
+	if ( $email_blocked || $domain_blocked ) {
+		maybe_store_entry( [
+			'fields'      => $storage_fields,
+			'client_meta' => $client,
+			'meta'        => [
+				'pwire_is_spam'       => 1,
+				'pwire_reason'        => $email_blocked ? 'email_blocked' : 'domain_blocked',
+				'pwire_spam_status'   => $email_blocked ? 'Email address blocked' : 'Email domain blocked',
+				'pwire_delta_ms'      => $delta_ms,
+				'pwire_notify_to'     => $notification_to,
+				'pwire_source_post'   => $post_id,
+				'pwire_source_block'  => $uid,
+				'pwire_form_instance' => $form_instance,
+				'pwire_quick_form_field_labels'  => $field_labels,
+			],
+			'post_status' => 'spam',
+		] );
+
+		return [
+			'success' => true,
+			'message' => $confirmation_message,
+			'errors'  => [],
+			'is_spam' => true,
+		];
+	}
+
+
 	$hp = isset( $raw['pwire_hp'] ) && is_string( $raw['pwire_hp'] ) ? trim( $raw['pwire_hp'] ) : '';
 	if ( $hp !== '' ) {
 		maybe_store_entry( [
-			'fields'      => $clean,
+			'fields'      => $storage_fields,
 			'client_meta' => $client,
 			'meta'        => [
 				'pwire_is_spam'       => 1,
@@ -928,7 +1083,7 @@ function process_submission( array $raw ): array {
 		}
 
 		maybe_store_entry( [
-			'fields'      => $clean,
+			'fields'      => $storage_fields,
 			'client_meta' => $client,
 			'meta'        => [
 				'pwire_is_spam'       => 1,
@@ -955,7 +1110,7 @@ function process_submission( array $raw ): array {
 
 	if ( throttle_key( $client ) ) {
 		maybe_store_entry( [
-			'fields'      => $clean,
+			'fields'      => $storage_fields,
 			'client_meta' => $client,
 			'meta'        => [
 				'pwire_is_spam'       => 1,
@@ -979,8 +1134,18 @@ function process_submission( array $raw ): array {
 		];
 	}
 
-	$errors = validate_fields( $clean, $schema );
+	$errors = validate_fields( $clean, $schema, $fields_config );
 
+	$scan_fields = [];
+	foreach ( [ 'email' => QUICK_FORM_EMAIL_MAX_BYTES, 'message' => QUICK_FORM_MESSAGE_MAX_BYTES ] as $field => $limit ) {
+		if ( empty( $fields_config['fields'][ $field ]['enabled'] ) || ! isset( $clean[ $field ] ) ) {
+			continue;
+		}
+		$scan_fields[ $field ] = $clean[ $field ];
+		if ( ( is_string( $raw[ $field ] ?? null ) && strlen( $raw[ $field ] ) > $limit ) || strlen( $clean[ $field ] ) > $limit ) {
+			$errors[ $field ] = $field === 'email' ? 'Please enter a shorter email address.' : 'Please shorten your message and try again.';
+		}
+	}
 	if ( $errors ) {
 		return [
 			'success' => false,
@@ -990,23 +1155,61 @@ function process_submission( array $raw ): array {
 		];
 	}
 
+	$blocklist_meta = [];
+	$content_blocked = false;
+	if ( array_filter( $scan_fields, static fn ( $value ) => $value !== '' )
+		&& function_exists( __NAMESPACE__ . '\Blocklist\mode' ) && ( $mode = Blocklist\mode() ) !== 'disabled' ) {
+		$hit = $snapshot = null;
+		try {
+			$snapshot = Blocklist\load_matcher();
+			$hit = $snapshot['matcher']->match( $scan_fields );
+		} catch ( \Throwable $error ) {
+			Blocklist\record_health_failure( 'matcher_error' );
+		}
+		if ( ! empty( $snapshot['upstream_inconsistent'] ) ) {
+			Blocklist\record_health_failure( 'upstream_inconsistent' );
+		}
+		if ( $hit !== null ) {
+			$content_blocked = $mode === 'enforce';
+			$blocklist_meta = [
+				'pwire_blocklist_matched' => 1,
+				'pwire_blocklist_match'   => wp_slash( $hit['term'] ),
+				'pwire_blocklist_field'   => $hit['field'],
+				'pwire_blocklist_source'  => $hit['source'],
+				'pwire_blocklist_mode'    => $mode,
+				'pwire_blocklist_version' => $snapshot['version'],
+			];
+			if ( $content_blocked ) {
+				$blocklist_meta['pwire_reason'] = 'content_blocked';
+			}
+		}
+	}
 	$entry_id = maybe_store_entry( [
-		'fields'      => $clean,
+		'fields'      => $storage_fields,
 		'client_meta' => $client,
 		'meta'        => [
-			'pwire_is_spam'       => 0,
-			'pwire_spam_status'   => 'OK',
-				'pwire_delta_ms'      => $delta_ms,
-				'pwire_notify_to'     => $notification_to,
-				'pwire_source_post'   => $post_id,
-				'pwire_source_block'  => $uid,
-				'pwire_form_instance' => $form_instance,
-				'pwire_quick_form_field_labels'  => $field_labels,
-			],
-			'post_status' => 'pwire_lead',
-		] );
+			'pwire_is_spam'                 => (int) $content_blocked,
+			'pwire_spam_status'             => $content_blocked ? 'Content blocklist match' : 'OK',
+			'pwire_delta_ms'                => $delta_ms,
+			'pwire_notify_to'               => $notification_to,
+			'pwire_source_post'             => $post_id,
+			'pwire_source_block'            => $uid,
+			'pwire_form_instance'           => $form_instance,
+			'pwire_quick_form_field_labels' => $field_labels,
+		] + $blocklist_meta,
+		'post_status' => $content_blocked ? 'spam' : 'pwire_lead',
+	] );
 
-	$email_ok = send_notification_email( $clean, $client, $entry_id, $post_id );
+	if ( $content_blocked ) {
+		return [
+			'success' => true,
+			'message' => $confirmation_message,
+			'errors'  => [],
+			'is_spam' => true,
+		];
+	}
+
+	$email_ok = send_notification_email( $storage_fields, $client, $entry_id, $post_id );
 
 	if ( ! $email_ok ) {
 		return [
@@ -1026,37 +1229,52 @@ function process_submission( array $raw ): array {
 }
 
 /**
+ * @return array{0: string[], 1: array<string,array>}
+ */
+function get_submission_field_config_parts( array $fields_config = [] ): array {
+	$order = isset( $fields_config['order'] ) && is_array( $fields_config['order'] ) ? $fields_config['order'] : [];
+	$defs  = isset( $fields_config['fields'] ) && is_array( $fields_config['fields'] ) ? $fields_config['fields'] : [];
+
+	if ( ( ! $order || ! $defs ) && function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
+		$reg   = get_quick_form_field_registry();
+		$order = isset( $reg['order'] ) && is_array( $reg['order'] ) ? $reg['order'] : [];
+		$defs  = isset( $reg['fields'] ) && is_array( $reg['fields'] ) ? $reg['fields'] : [];
+	}
+
+	// Layout controls are not part of the submission allowlist.
+	$defs  = array_filter( $defs, static fn( $def ) => ( $def['type'] ?? '' ) !== 'step-break' );
+	$order = array_values( array_filter( $order, static fn( $key ) => isset( $defs[ $key ] ) ) );
+	return [ $order, $defs ];
+}
+
+/**
  * Build a map of active field slugs to labels for the current submission.
  *
  * @param array $schema Enabled/required schema decoded from the submitted form.
  *
  * @return array<string,string>
  */
-function build_field_labels_for_submission( array $schema ): array {
+function build_field_labels_for_submission( array $schema, array $fields_config = [] ): array {
 	$labels = [];
 
-	if ( function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
-		$reg   = get_quick_form_field_registry();
-		$order = isset( $reg['order'] ) && is_array( $reg['order'] ) ? $reg['order'] : [];
-		$defs  = isset( $reg['fields'] ) && is_array( $reg['fields'] ) ? $reg['fields'] : [];
+	[ $order, $defs ] = get_submission_field_config_parts( $fields_config );
 
-		foreach ( $order as $key ) {
-			if ( ! is_string( $key ) || $key === '' ) {
-				continue;
-			}
-
-			$schema_enabled = ! isset( $schema[ $key ]['enabled'] ) || (bool) $schema[ $key ]['enabled'];
-			if ( ! $schema_enabled ) {
-				continue;
-			}
-
-			$def   = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
-			$label = isset( $def['label'] ) && is_string( $def['label'] ) && $def['label'] !== '' ? $def['label'] : $key;
-			$label = trim( wp_strip_all_tags( $label ) );
-			$label = $label !== '' ? $label : $key;
-
-			$labels[ $key ] = $label;
+	foreach ( $order as $key ) {
+		if ( ! is_string( $key ) || $key === '' ) {
+			continue;
 		}
+
+		$schema_enabled = ! isset( $schema[ $key ]['enabled'] ) || (bool) $schema[ $key ]['enabled'];
+		if ( ! $schema_enabled ) {
+			continue;
+		}
+
+		$def   = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
+		$label = isset( $def['label'] ) && is_string( $def['label'] ) && $def['label'] !== '' ? $def['label'] : $key;
+		$label = trim( wp_strip_all_tags( $label ) );
+		$label = $label !== '' ? $label : $key;
+
+		$labels[ $key ] = $label;
 	}
 
 	// Fallback: use schema keys if registry is unavailable.
@@ -1087,6 +1305,9 @@ function parse_fields_schema( array $raw ): array {
 				continue;
 			}
 			$def = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
+			if ( ( $def['type'] ?? '' ) === 'step-break' ) {
+				continue;
+			}
 
 			$defaults[ $key ] = [
 				'enabled'  => array_key_exists( 'enabled', $def ) ? (bool) $def['enabled'] : true,
@@ -1146,75 +1367,279 @@ function is_checked_quick_form_checkbox_value( $value ): bool {
 	return in_array( $normalized, [ '1', 'true', 'on', 'yes', 'checked' ], true );
 }
 
-function sanitize_fields( array $raw, array $schema ): array {
+function normalize_quick_form_postal_code_value( string $value ): string {
+	$compact = preg_replace( '/\s+/', '', trim( $value ) );
+	$compact = is_string( $compact ) ? strtoupper( $compact ) : '';
+
+	if ( ! preg_match( '/^[ABCEGHJ-NPRSTVXY][0-9][ABCEGHJ-NPRSTV-Z][0-9][ABCEGHJ-NPRSTV-Z][0-9]$/', $compact ) ) {
+		return '';
+	}
+
+	return substr( $compact, 0, 3 ) . ' ' . substr( $compact, 3 );
+}
+
+function get_quick_form_currency_symbol( array $def ): string {
+	$symbol = isset( $def['currencySymbol'] ) && is_string( $def['currencySymbol'] )
+		? trim( wp_strip_all_tags( $def['currencySymbol'] ) )
+		: '$';
+
+	return $symbol !== '' ? $symbol : '$';
+}
+
+function parse_quick_form_number_value( string $value, array $def ): array {
+	$mode     = get_quick_form_number_mode( $def );
+	$decimals = get_quick_form_number_decimals( $def );
+	$value    = trim( $value );
+
+	if ( $value === '' ) {
+		return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+	}
+
+	if ( $mode === 'integer' ) {
+		if ( ! preg_match( '/^-?\d+$/', $value ) ) {
+			return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+		}
+
+		$number = (int) $value;
+
+		return [
+			'valid'      => true,
+			'number'     => (float) $number,
+			'normalized' => (string) $number,
+		];
+	}
+
+	$pattern = '/^-?(?:\d+(?:\.\d{0,' . (string) $decimals . '})?|\.\d{1,' . (string) $decimals . '})$/';
+	if ( $decimals < 1 || ! preg_match( $pattern, $value ) ) {
+		return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+	}
+
+	$number = (float) $value;
+
+	return [
+		'valid'      => true,
+		'number'     => $number,
+		'normalized' => number_format( $number, $decimals, '.', '' ),
+	];
+}
+
+function parse_quick_form_currency_value( string $value, array $def ): array {
+	$mode     = get_quick_form_number_mode( $def );
+	$decimals = get_quick_form_number_decimals( $def );
+	$symbol   = get_quick_form_currency_symbol( $def );
+	$value    = trim( html_entity_decode( $value, ENT_QUOTES, get_bloginfo( 'charset' ) ) );
+
+	if ( $value === '' ) {
+		return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+	}
+
+	$value = str_replace( [ $symbol, '$', ',' ], '', $value );
+	$value = preg_replace( '/\s+/', '', $value );
+	$value = is_string( $value ) ? $value : '';
+
+	if ( $mode === 'integer' ) {
+		if ( ! preg_match( '/^-?\d+(?:\.\d*)?$/D', $value, $matches ) ) {
+			return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+		}
+
+		$number = (int) (float) $matches[0];
+
+		return [
+			'valid'      => true,
+			'number'     => (float) $number,
+			'normalized' => (string) $number,
+		];
+	}
+
+	$pattern = '/^-?(?:\d+(?:\.\d{0,' . (string) $decimals . '})?|\.\d{1,' . (string) $decimals . '})$/';
+	if ( $decimals < 1 || ! preg_match( $pattern, $value ) ) {
+		return [ 'valid' => false, 'number' => 0.0, 'normalized' => '' ];
+	}
+
+	$number = (float) $value;
+
+	return [
+		'valid'      => true,
+		'number'     => $number,
+		'normalized' => number_format( $number, $decimals, '.', '' ),
+	];
+}
+
+function get_quick_form_number_bounds_error( float $number, array $def ): string {
+	if ( array_key_exists( 'min', $def ) && is_numeric( $def['min'] ) && $number < (float) $def['min'] ) {
+		return 'Please enter a value greater than or equal to ' . rtrim( rtrim( sprintf( '%.2F', (float) $def['min'] ), '0' ), '.' ) . '.';
+	}
+
+	if ( array_key_exists( 'max', $def ) && is_numeric( $def['max'] ) && $number > (float) $def['max'] ) {
+		return 'Please enter a value less than or equal to ' . rtrim( rtrim( sprintf( '%.2F', (float) $def['max'] ), '0' ), '.' ) . '.';
+	}
+
+	return '';
+}
+
+function format_quick_form_currency_value( float $number, array $def ): string {
+	$decimals = get_quick_form_number_decimals( $def );
+	$symbol   = get_quick_form_currency_symbol( $def );
+	$negative = $number < 0 ? '-' : '';
+	$amount   = number_format( abs( $number ), $decimals, '.', ',' );
+
+	return $negative . $symbol . $amount;
+}
+
+function sanitize_fields( array $raw, array $schema, array $fields_config = [] ): array {
 
 	$clean = [];
 
 	// Registry-driven sanitize (canonical allowlist + canonical types).
-	if ( function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
-		$reg   = get_quick_form_field_registry();
-		$order = isset( $reg['order'] ) && is_array( $reg['order'] ) ? $reg['order'] : [];
-		$defs  = isset( $reg['fields'] ) && is_array( $reg['fields'] ) ? $reg['fields'] : [];
+	[ $order, $defs ] = get_submission_field_config_parts( $fields_config );
 
-		foreach ( $order as $key ) {
-			if ( ! is_string( $key ) || $key === '' ) {
-				continue;
-			}
+	foreach ( $order as $key ) {
+		if ( ! is_string( $key ) || $key === '' ) {
+			continue;
+		}
 
-			$cfg = isset( $schema[ $key ] ) && is_array( $schema[ $key ] ) ? $schema[ $key ] : [];
-			if ( isset( $cfg['enabled'] ) && ! $cfg['enabled'] ) {
-				continue;
-			}
+		$cfg = isset( $schema[ $key ] ) && is_array( $schema[ $key ] ) ? $schema[ $key ] : [];
+		if ( isset( $cfg['enabled'] ) && ! $cfg['enabled'] ) {
+			continue;
+		}
 
-			$def  = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
-			$type = isset( $def['type'] ) && is_string( $def['type'] ) ? $def['type'] : 'text';
+		$def  = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
+		$type = isset( $def['type'] ) && is_string( $def['type'] ) ? $def['type'] : 'text';
 
-			$raw_value = $raw[ $key ] ?? '';
-			$val       = is_scalar( $raw_value ) ? (string) $raw_value : '';
+		$raw_value = $raw[ $key ] ?? '';
+		$val       = is_scalar( $raw_value ) ? (string) $raw_value : '';
 
-			switch ( $type ) {
-				case 'checkbox':
-					$clean[ $key ] = is_checked_quick_form_checkbox_value( $raw_value ) ? 'Checked' : 'Unchecked';
-					break;
+		switch ( $type ) {
+			case 'checkbox':
+				$clean[ $key ] = is_checked_quick_form_checkbox_value( $raw_value ) ? 'Checked' : 'Unchecked';
+				break;
 
-				case 'email':
-					$clean[ $key ] = sanitize_email( $val );
-					break;
+			case 'email':
+				$clean[ $key ] = sanitize_email( $val );
+				break;
 
-				case 'textarea':
-					$clean[ $key ] = sanitize_textarea_field( $val );
-					break;
+			case 'textarea':
+				$clean[ $key ] = sanitize_textarea_field( $val );
+				break;
 
-				case 'tel':
-				case 'text':
-				default:
-					$clean[ $key ] = sanitize_text_field( $val );
-					break;
-			}
+			case 'select':
+			case 'tel':
+			case 'text':
+			default:
+				$clean[ $key ] = sanitize_text_field( $val );
+				break;
 		}
 	}
 
 	return $clean;
 }
 
-function validate_fields( array $clean, array $schema ): array {
+function format_fields_for_submission( array $clean, array $fields_config = [] ): array {
+	$formatted = $clean;
 
-	$errors = [];
-	$field_types = [];
+	[ $order, $defs ] = get_submission_field_config_parts( $fields_config );
 
-	if ( function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
-		$reg   = get_quick_form_field_registry();
-		$order = isset( $reg['order'] ) && is_array( $reg['order'] ) ? $reg['order'] : [];
-		$defs  = isset( $reg['fields'] ) && is_array( $reg['fields'] ) ? $reg['fields'] : [];
+	foreach ( $order as $key ) {
+		if ( ! is_string( $key ) || $key === '' || ! array_key_exists( $key, $formatted ) ) {
+			continue;
+		}
 
-		foreach ( $order as $field_key ) {
-			if ( ! is_string( $field_key ) || $field_key === '' ) {
-				continue;
+		$def  = isset( $defs[ $key ] ) && is_array( $defs[ $key ] ) ? $defs[ $key ] : [];
+		$type = isset( $def['type'] ) && is_string( $def['type'] ) ? $def['type'] : 'text';
+		$validation = get_quick_form_field_validation( $def );
+
+		$value = trim( (string) $formatted[ $key ] );
+		if ( $value === '' ) {
+			continue;
+		}
+
+		if ( $type === 'select' ) {
+			$options = isset( $def['options'] ) && is_array( $def['options'] ) ? $def['options'] : [];
+			foreach ( $options as $option ) {
+				if ( ! is_array( $option ) ) {
+					continue;
+				}
+
+				$option_value = isset( $option['value'] ) && is_string( $option['value'] ) ? $option['value'] : '';
+				if ( $option_value === '' || $option_value !== $value ) {
+					continue;
+				}
+
+				$option_label = isset( $option['label'] ) && is_string( $option['label'] ) ? $option['label'] : $option_value;
+				$option_label = trim( wp_strip_all_tags( $option_label ) );
+
+				$formatted[ $key ] = $option_label !== '' ? $option_label : $option_value;
+				break;
 			}
 
-			$def = isset( $defs[ $field_key ] ) && is_array( $defs[ $field_key ] ) ? $defs[ $field_key ] : [];
+			continue;
+		}
 
-			$field_types[ $field_key ] = isset( $def['type'] ) && is_string( $def['type'] ) ? $def['type'] : 'text';
+		if ( $validation === 'postal_code' ) {
+			$postal_code = normalize_quick_form_postal_code_value( $value );
+			if ( $postal_code !== '' ) {
+				$formatted[ $key ] = $postal_code;
+			}
+
+			continue;
+		}
+
+		if ( $validation === 'number' ) {
+			$parsed = parse_quick_form_number_value( $value, $def );
+			if ( ! empty( $parsed['valid'] ) ) {
+				$formatted[ $key ] = (string) $parsed['normalized'];
+			}
+
+			continue;
+		}
+
+		if ( $validation === 'currency' ) {
+			$parsed = parse_quick_form_currency_value( $value, $def );
+			if ( ! empty( $parsed['valid'] ) ) {
+				$formatted[ $key ] = format_quick_form_currency_value( (float) $parsed['number'], $def );
+			}
+		}
+	}
+
+	return $formatted;
+}
+
+function validate_fields( array $clean, array $schema, array $fields_config = [] ): array {
+
+	$errors = [];
+	$field_types           = [];
+	$field_defs            = [];
+	$field_validations     = [];
+	$select_allowed_values = [];
+
+	[ $order, $defs ] = get_submission_field_config_parts( $fields_config );
+
+	foreach ( $order as $field_key ) {
+		if ( ! is_string( $field_key ) || $field_key === '' ) {
+			continue;
+		}
+
+		$def  = isset( $defs[ $field_key ] ) && is_array( $defs[ $field_key ] ) ? $defs[ $field_key ] : [];
+		$type = isset( $def['type'] ) && is_string( $def['type'] ) ? $def['type'] : 'text';
+
+		$field_types[ $field_key ] = $type;
+		$field_defs[ $field_key ] = $def;
+		$field_validations[ $field_key ] = get_quick_form_field_validation( $def );
+
+		if ( $type === 'select' ) {
+			$select_allowed_values[ $field_key ] = [];
+			$options                             = isset( $def['options'] ) && is_array( $def['options'] ) ? $def['options'] : [];
+
+			foreach ( $options as $option ) {
+				if ( ! is_array( $option ) ) {
+					continue;
+				}
+
+				$option_value = isset( $option['value'] ) && is_string( $option['value'] ) ? $option['value'] : '';
+				if ( $option_value !== '' ) {
+					$select_allowed_values[ $field_key ][] = $option_value;
+				}
+			}
 		}
 	}
 
@@ -1222,6 +1647,8 @@ function validate_fields( array $clean, array $schema ): array {
 		$enabled  = isset( $cfg['enabled'] ) ? (bool) $cfg['enabled'] : true;
 		$required = isset( $cfg['required'] ) ? (bool) $cfg['required'] : false;
 		$type     = isset( $field_types[ $key ] ) ? (string) $field_types[ $key ] : 'text';
+		$def      = isset( $field_defs[ $key ] ) && is_array( $field_defs[ $key ] ) ? $field_defs[ $key ] : [];
+		$validation = isset( $field_validations[ $key ] ) ? (string) $field_validations[ $key ] : '';
 
 		if ( ! $enabled ) {
 			continue;
@@ -1242,15 +1669,60 @@ function validate_fields( array $clean, array $schema ): array {
 			continue;
 		}
 
-		if ( $type === 'email' && $value !== '' && ! is_email( $value ) ) {
+		if ( $validation === 'email' && $value !== '' && ! is_email( $value ) ) {
 			$errors[ $key ] = 'Please enter a valid email address.';
 			continue;
 		}
 
-		if ( $type === 'tel' && $value !== '' ) {
+		if ( $type === 'select' && $value !== '' ) {
+			$allowed_values = isset( $select_allowed_values[ $key ] ) ? $select_allowed_values[ $key ] : [];
+			if ( ! in_array( $value, $allowed_values, true ) ) {
+				$errors[ $key ] = 'Please select a valid option.';
+			}
+			continue;
+		}
+
+		if ( $validation === 'tel' && $value !== '' ) {
 			$digits = preg_replace( '/\D+/', '', $value );
-			if ( is_string( $digits ) && $digits !== '' && strlen( $digits ) < 7 ) {
+			if ( is_string( $digits ) && strlen( $digits ) < 7 ) {
 				$errors[ $key ] = 'Please enter a valid phone number.';
+			}
+			continue;
+		}
+
+		if ( $validation === 'postal_code' && $value !== '' ) {
+			if ( normalize_quick_form_postal_code_value( $value ) === '' ) {
+				$errors[ $key ] = 'Please enter a valid Canadian postal code.';
+			}
+			continue;
+		}
+
+		if ( $validation === 'number' && $value !== '' ) {
+			$parsed = parse_quick_form_number_value( $value, $def );
+			if ( empty( $parsed['valid'] ) ) {
+				$errors[ $key ] = get_quick_form_number_mode( $def ) === 'integer'
+					? 'Please enter a whole number.'
+					: 'Please enter a valid number.';
+				continue;
+			}
+
+			$bounds_error = get_quick_form_number_bounds_error( (float) $parsed['number'], $def );
+			if ( $bounds_error !== '' ) {
+				$errors[ $key ] = $bounds_error;
+			}
+			continue;
+		}
+
+		if ( $validation === 'currency' && $value !== '' ) {
+			$parsed = parse_quick_form_currency_value( $value, $def );
+			if ( empty( $parsed['valid'] ) ) {
+				$errors[ $key ] = 'Please enter a valid amount.';
+				continue;
+			}
+
+			$bounds_error = get_quick_form_number_bounds_error( (float) $parsed['number'], $def );
+			if ( $bounds_error !== '' ) {
+				$errors[ $key ] = $bounds_error;
 			}
 		}
 	}
@@ -1270,7 +1742,7 @@ function get_timing_state( string $delta_ms ): string {
 
 	$delta = (int) $delta_ms;
 
-	$min_ms = 2000;
+	$min_ms = 4000;
 	$max_ms = 30 * DAY_IN_SECONDS * 1000;
 
 	if ( $delta < $min_ms ) {
@@ -1367,7 +1839,7 @@ function maybe_store_entry( array $payload ): int {
 	return (int) $post_id;
 }
 
-function send_notification_email( array $fields, array $client, int $entry_id, int $source_post_id = 0 ): bool {
+function send_notification_email( array $fields, array $client, int $entry_id, int $source_post_id = 0, bool $reviewed_lead = false ): bool {
 
 	$notify_raw = get_post_meta( $entry_id, 'pwire_notify_to', true );
 	$notify_raw = is_string( $notify_raw ) ? $notify_raw : '';
@@ -1394,14 +1866,8 @@ function send_notification_email( array $fields, array $client, int $entry_id, i
 		return false;
 	}
 
-	// Store who we intended to notify on the Entry post.
-	update_post_meta( $entry_id, 'pwire_notification_sent_to', $to );
-
-	$is_spam     = false;
 	$spam_status = get_post_meta( $entry_id, 'pwire_spam_status', true );
-	if ( $spam_status && $spam_status !== 'OK' ) {
-		$is_spam = true;
-	}
+	$is_spam     = ! $reviewed_lead && $spam_status && $spam_status !== 'OK';
 
 	$subject = 'New Quick Form submission';
 	if ( $is_spam ) {
@@ -1419,7 +1885,22 @@ function send_notification_email( array $fields, array $client, int $entry_id, i
 
 	$rows = [];
 
-	if ( function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
+	$stored_labels = get_entry_field_labels( $entry_id );
+
+	if ( $stored_labels ) {
+		foreach ( $stored_labels as $key => $label ) {
+			if ( ! is_string( $key ) || ! array_key_exists( $key, $fields ) ) {
+				continue;
+			}
+
+			$label = is_string( $label ) ? trim( wp_strip_all_tags( $label ) ) : '';
+			$label = $label !== '' ? $label : $key;
+
+			$rows[ $label ] = (string) $fields[ $key ];
+		}
+	}
+
+	if ( ! $rows && function_exists( __NAMESPACE__ . '\get_quick_form_field_registry' ) ) {
 		$reg   = get_quick_form_field_registry();
 		$order = isset( $reg['order'] ) && is_array( $reg['order'] ) ? $reg['order'] : [];
 		$defs  = isset( $reg['fields'] ) && is_array( $reg['fields'] ) ? $reg['fields'] : [];
@@ -1487,5 +1968,11 @@ function send_notification_email( array $fields, array $client, int $entry_id, i
 
 	$body .= '</div>';
 
-	return (bool) wp_mail( $to, $subject, $body, $headers );
+	$sent = (bool) wp_mail( $to, $subject, $body, $headers );
+	if ( $entry_id > 0 && $sent ) {
+		// Store who we intended to notify on the Entry post.
+		update_post_meta( $entry_id, 'pwire_notification_sent_to', $to );
+		update_post_meta( $entry_id, LEAD_NOTIFICATION_SENT_AT, time() );
+	}
+	return $sent;
 }

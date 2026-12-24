@@ -87,3 +87,16 @@ function load_dependencies() {
 }
 
 load_dependencies();
+
+// Quick Form community synchronization is per site and disabled by default.
+$blocklist_namespace = 'PWire\NativeBlocks\QuickForm\Blocklist\\';
+if ( function_exists( $blocklist_namespace . 'reconcile_schedule' ) ) {
+	register_activation_hook( __FILE__, $blocklist_namespace . 'reconcile_schedule' );
+	register_deactivation_hook( __FILE__, $blocklist_namespace . 'unschedule_sync' );
+}
+
+$spam_retention_namespace = 'PWire\NativeBlocks\QuickForm\SpamRetention\\';
+if ( function_exists( $spam_retention_namespace . 'reconcile_schedule' ) ) {
+	register_activation_hook( __FILE__, $spam_retention_namespace . 'reconcile_schedule' );
+	register_deactivation_hook( __FILE__, $spam_retention_namespace . 'unschedule_cleanup' );
+}
