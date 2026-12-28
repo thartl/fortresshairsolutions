@@ -66,9 +66,12 @@ check($GLOBALS['options'][B\DATA_OPTION] === $body && $GLOBALS['autoload'][B\DAT
 check($GLOBALS['autoload'][B\STATE_OPTION] === false, 'state nonautoloaded');
 check(!isset($GLOBALS['http_calls'][0][1]['headers']['If-None-Match']), 'initial unconditional');
 check($GLOBALS['http_calls'][0][1]['sslverify'] === true && $GLOBALS['http_calls'][0][1]['limit_response_size'] === B\MAX_BYTES+1, 'HTTP safety');
+$previous_change = time() - 60;
+$GLOBALS['options'][B\STATE_OPTION]['last_changed'] = $previous_change;
 $data_write_count = count(array_filter($GLOBALS['writes'], fn($k)=>$k===B\DATA_OPTION));
 $GLOBALS['response'] = ['status'=>304];
 check(B\synchronize()['result'] === 'unchanged', '304');
+check($GLOBALS['options'][B\STATE_OPTION]['last_changed'] === $previous_change, '304 preserves last change');
 $GLOBALS['autoload'][B\DATA_OPTION] = true;
 $GLOBALS['fail_autoload'] = B\DATA_OPTION;
 check(B\synchronize()['error'] === 'autoload_verification_failed', 'autoload failure reported');
@@ -84,12 +87,14 @@ foreach ([new WP_Error('http_request_failed'), ['status'=>429], ['status'=>500],
 }
 $GLOBALS['response'] = ['status'=>200,'body'=>$body,'headers'=>['etag'=>'"v2"']];
 check(B\synchronize()['result'] === 'unchanged', 'identical body');
+check($GLOBALS['options'][B\STATE_OPTION]['last_changed'] === $previous_change, 'identical body preserves last change');
 check(count(array_filter($GLOBALS['writes'], fn($k)=>$k===B\DATA_OPTION)) === $data_write_count, 'no data write on identical');
 $GLOBALS['response'] = ['status'=>200,'body'=>fixture(46000,'yy'),'headers'=>['etag'=>'bad']];
 $GLOBALS['fail_write'] = B\DATA_OPTION;
 check(B\synchronize()['error'] === 'data_write_failed' && $GLOBALS['options'][B\DATA_OPTION] === $body, 'write failed');
 $GLOBALS['fail_write'] = '';
 check(B\synchronize()['result'] === 'updated' && $GLOBALS['options'][B\STATE_OPTION]['etag'] === null, 'updated with invalid ETag ignored');
+check($GLOBALS['options'][B\STATE_OPTION]['last_changed'] > $previous_change, 'updated body advances last change');
 $GLOBALS['response'] = ['status'=>304];
 check(B\synchronize()['error'] === 'unexpected_304', '304 without validator');
 $GLOBALS['lock_busy'] = true;

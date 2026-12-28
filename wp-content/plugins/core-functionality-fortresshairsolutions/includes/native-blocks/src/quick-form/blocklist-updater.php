@@ -211,9 +211,11 @@ function synchronize(bool $force = false, bool $manual = false): array {
 		if (!$changed && !ensure_nonautoloaded(DATA_OPTION)) {
 			return $finish('error', 'autoload_verification_failed');
 		}
+		if ($changed) {
+			$info['last_changed'] = time();
+		}
 		return $finish($changed ? 'updated' : 'unchanged', null, $info + [
 			'etag' => valid_etag(wp_remote_retrieve_header($response, 'etag')),
-			'last_changed' => !$same_version ? time() : ($state['last_changed'] ?? time()),
 		]);
 	} finally {
 		release_sync_lock();
